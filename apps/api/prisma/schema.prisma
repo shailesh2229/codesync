@@ -1,0 +1,265 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String              @id @default(cuid())
+  email           String              @unique
+  displayName     String
+  /// Null for guests and people who only sign in with GitHub.
+  passwordHash    String?
+  emailVerifiedAt DateTime?
+  githubId        String?             @unique
+  /// Guests (demo visitors, invite links without an account) expire and are cleaned up.
+  isGuest         Boolean             @default(false)
+  /// Demo bot accounts act in demo rooms.
+  isBot           Boolean             @default(false)
+  expiresAt       DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  sessions        Session[]
+  resets          PasswordReset[]
+  verifications   EmailVerification[]
+  memberships     Membership[]
+  ownedRooms      Room[]              @relation("RoomOwner")
+  messages        Message[]
+}
+
+model Session {
+  id          String   @id @default(cuid())
+  tokenDigest String   @unique
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+model PasswordReset {
+  id          String    @id @default(cuid())
+  tokenDigest String    @unique
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model EmailVerification {
+  id          String    @id @default(cuid())
+  tokenDigest String    @unique
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model Room {
+  id             String       @id @default(cuid())
+  name           String
+  ownerId        String
+  owner          User         @relation("RoomOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  visibility     String       @default("private") // public | private
+  /// Demo scenario (collab | interview | viewer) for temporary demo rooms.
+  demo           String?
+  expiresAt      DateTime?
+  /// Keep the edit journal so the session can be replayed (disclosed to everyone in the room).
+  recordPlayback Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  memberships    Membership[]
+  invites        Invite[]
+  files          File[]
+  messages       Message[]
+  executions     Execution[]
+  interviews     Interview[]
+}
+
+model Membership {
+  id           String   @id @default(cuid())
+  roomId       String
+  room         Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role         String // owner | editor | viewer
+  joinedAt     DateTime @default(now())
+  lastOpenedAt DateTime @default(now())
+
+  @@unique([roomId, userId])
+  @@index([userId, lastOpenedAt])
+}
+
+model Invite {
+  id             String    @id @default(cuid())
+  roomId         String
+  room           Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  tokenDigest    String    @unique
+  role           String
+  expiresAt      DateTime
+  maxRedemptions Int       @default(5)
+  redemptions    Int       @default(0)
+  revokedAt      DateTime?
+  createdById    String
+  createdAt      DateTime  @default(now())
+
+  @@index([roomId])
+}
+
+model File {
+  id          String       @id @default(cuid())
+  roomId      String
+  room        Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  parentId    String?
+  parent      File?        @relation("Tree", fields: [parentId], references: [id], onDelete: Cascade)
+  children    File[]       @relation("Tree")
+  kind        String // file | folder
+  name        String
+  /// "<parentId|root>/<lowercased name>" while active, NULL once deleted.
+  /// Enforces unique names among active siblings, including root files.
+  siblingKey  String?
+  deletedAt   DateTime?
+  generation  Int          @default(1)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  updates     FileUpdate[]
+  checkpoints Checkpoint[]
+  snapshots   Snapshot[]
+
+  @@unique([roomId, siblingKey])
+  @@index([roomId, deletedAt])
+}
+
+/// Durable edit journal: one row per acknowledged Yjs update.
+model FileUpdate {
+  seq        Int      @id @default(autoincrement())
+  fileId     String
+  file       File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  generation Int
+  changeId   String
+  payload    Bytes
+  authorId   String
+  createdAt  DateTime @default(now())
+
+  @@unique([fileId, changeId])
+  @@index([fileId, generation, seq])
+}
+
+/// Rolling recovery checkpoints (not shown to people).
+model Checkpoint {
+  id         String   @id @default(cuid())
+  fileId     String
+  file       File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  generation Int
+  coveredSeq Int
+  state      Bytes
+  createdAt  DateTime @default(now())
+
+  @@index([fileId, generation, coveredSeq])
+}
+
+/// Named versions people browse, compare and restore.
+model Snapshot {
+  id         String   @id @default(cuid())
+  fileId     String
+  file       File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  generation Int
+  label      String
+  kind       String   @default("named") // named | pre-restore
+  text       String
+  creatorId  String
+  createdAt  DateTime @default(now())
+
+  @@index([fileId, createdAt])
+}
+
+model Message {
+  id        String   @id @default(cuid())
+  roomId    String
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  text      String
+  clientId  String
+  createdAt DateTime @default(now())
+
+  @@unique([authorId, clientId])
+  @@index([roomId, createdAt, id])
+}
+
+model Execution {
+  id            String    @id @default(cuid())
+  roomId        String
+  room          Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  fileId        String
+  fileName      String
+  revision      String
+  source        String
+  language      String
+  requesterId   String
+  status        String    @default("queued")
+  stdout        String    @default("")
+  stderr        String    @default("")
+  durationMs    Int?
+  memoryKb      Int?
+  tests         Json?
+  withTests     Boolean   @default(false)
+  interviewId   String?
+  provider      String
+  providerJobId String?
+  /// Who executed it: the requester, the interviewer (verified) or a server runner.
+  executorId    String?
+  verified      Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  finishedAt    DateTime?
+
+  @@index([roomId, createdAt])
+  @@index([requesterId, createdAt])
+  @@index([interviewId, createdAt])
+}
+
+model Interview {
+  id           String    @id @default(cuid())
+  roomId       String
+  room         Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  title        String
+  prompt       String
+  status       String    @default("draft")
+  durationMs   Int
+  deadline     DateTime?
+  remainingMs  Int?
+  startedAt    DateTime?
+  endedAt      DateTime?
+  functionName String    @default("solve")
+  testCases    Json      @default("[]")
+  allowAi      Boolean   @default(false)
+  allowRun     Boolean   @default(true)
+  difficulty   String?
+  questionId   String?
+  language     String    @default("javascript")
+  /// Private to the interviewer; never broadcast.
+  hostNotes    String    @default("")
+  createdById  String
+  createdAt    DateTime  @default(now())
+
+  @@index([roomId, createdAt])
+}
+
+model AiUsage {
+  id        String   @id @default(cuid())
+  userId    String
+  roomId    String
+  chars     Int
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}

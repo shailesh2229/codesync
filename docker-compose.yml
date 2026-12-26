@@ -1,0 +1,39 @@
+# Local production-like stack: docker compose up --build
+# Web on http://localhost:3200, API on http://localhost:4100.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: codesync
+      POSTGRES_PASSWORD: codesync
+      POSTGRES_DB: codesync
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codesync"]
+      interval: 5s
+      retries: 10
+
+  api:
+    build: { context: ., target: api }
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgresql://codesync:codesync@db:5432/codesync
+      WEB_ORIGIN: http://localhost:3200
+      API_PUBLIC_URL: http://localhost:4100
+      # Production disables the dev mailbox: configure SMTP_URL or RESEND_API_KEY to send email.
+      # Session cookies are Secure in production, so serve both apps over HTTPS outside localhost.
+    env_file:
+      - path: apps/api/.env
+        required: false
+    ports: ["4100:4100"]
+
+  web:
+    build:
+      context: .
+      target: web
+      args: { NEXT_PUBLIC_API_ORIGIN: http://localhost:4100 }
+    depends_on: [api]
+    ports: ["3200:3200"]
+
+volumes:
+  pgdata:

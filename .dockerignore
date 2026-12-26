@@ -1,0 +1,12 @@
+**/node_modules
+**/.next
+**/dist
+.data
+.git
+.env
+**/.env
+test-results
+playwright-report
+apps/web/public/monaco
+apps/web/public/pyodide
+backups

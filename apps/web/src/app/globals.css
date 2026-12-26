@@ -1,0 +1,167 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-panel: var(--panel);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
+  --color-brand: var(--brand);
+  --color-brand-soft: var(--brand-soft);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+  --animate-pulse-dot: pulse-dot 1.6s ease-in-out infinite;
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .35; }
+  }
+}
+
+/* CodeSync is dark-first: an IDE surface that is easy on the eyes for long sessions. */
+:root,
+.dark {
+  --background: #0b0d12;
+  --foreground: #e8eaf0;
+  --surface: #0f1218;     /* editor and panels */
+  --surface-2: #141822;   /* raised rows, inputs */
+  --panel: #11141b;
+  --card: #12151d;
+  --card-foreground: #e8eaf0;
+  --popover: #141822;
+  --popover-foreground: #e8eaf0;
+  --primary: #7c6cf2;     /* violet, 4.7:1 with white text */
+  --primary-foreground: #ffffff;
+  --brand: #a597ff;       /* accent text on dark, 7.6:1 */
+  --brand-soft: rgb(124 108 242 / 0.14);
+  --secondary: #1a1f2b;
+  --secondary-foreground: #e8eaf0;
+  --muted: #1a1f2b;
+  --muted-foreground: #9aa3b5;  /* 7.0:1 on background */
+  --accent: #1d2230;
+  --accent-foreground: #f1f3f8;
+  --destructive: #f26d6d;
+  --success: #3ccf91;
+  --warning: #f5b94a;
+  --info: #5cb8ff;
+  --border: rgb(255 255 255 / 0.08);
+  --input: rgb(255 255 255 / 0.11);
+  --ring: #8f80ff;
+  --radius: 0.625rem;
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "ss01", "cv11";
+  }
+  button:not(:disabled), [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: rgb(124 108 242 / 0.35);
+  }
+  /* Slim scrollbars that match the dark surfaces. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 0.14) transparent;
+  }
+}
+
+@layer utilities {
+  .bg-grid {
+    background-image:
+      linear-gradient(rgb(255 255 255 / 0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgb(255 255 255 / 0.035) 1px, transparent 1px);
+    background-size: 48px 48px;
+  }
+  .text-balance { text-wrap: balance; }
+  .text-pretty { text-wrap: pretty; }
+}
+
+/* Remote collaborator cursors inside Monaco. Per-user colors are injected at runtime. */
+.cs-remote-caret {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 1.3em;
+  vertical-align: text-bottom;
+  border-left: 2px solid var(--cs-color, #a597ff);
+  margin-left: -1px;
+  margin-right: -1px;
+}
+.cs-remote-selection {
+  background: color-mix(in srgb, var(--cs-color, #a597ff) 24%, transparent);
+}
+.cs-remote-label {
+  position: absolute;
+  top: -1.25em;
+  left: -2px;
+  padding: 0 5px;
+  border-radius: 3px 3px 3px 0;
+  font: 600 10px/1.45 var(--font-geist-sans), system-ui, sans-serif;
+  color: #0b0d12;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 10;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  html, body { background: #fff !important; color: #14161c; }
+}
+
+.cs-playback-change {
+  background: color-mix(in oklab, var(--success) 22%, transparent);
+  border-radius: 2px;
+}
