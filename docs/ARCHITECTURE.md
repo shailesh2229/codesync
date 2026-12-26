@@ -76,3 +76,14 @@ An interview belongs to a room and has a status: `draft`, `running`, `paused` or
 * Structured request logs (JSON in production) with a request id echoed as `X-Request-Id`. Bodies, code, chat and tokens are never logged.
 * `reportError` logs server, socket and browser errors (`POST /client-errors`). If `ERROR_WEBHOOK_URL` is set, it also forwards them, rate-limited to 10 per minute.
 * `GET /health` reports database, runner, mail and OAuth status.
+
+## Several copies of the API
+
+With `CLUSTER=true`, copies of the API can share one database, and people in a room can be connected to different copies.
+
+* **Files.** Every write, checkpoint and restore takes a Postgres advisory lock on the file, inside one transaction. The copy first reads whatever the others added since it last looked (`DocManager.catchUp`), so journal order is commit order and nobody tidies away an entry another copy hasn't seen.
+* **Rooms.** `@socket.io/postgres-adapter` carries broadcasts between copies over `LISTEN`/`NOTIFY`. Changes to a person's own connection (role, removal, name) run on every copy through `Realtime.everywhere`.
+* **Interview clock.** Each copy with someone in the room keeps the timer. Ending is a conditional update, so it happens once.
+* **Demo teammate.** The copy that first moves the bot's membership on runs its script.
+
+`apps/api/test/copies.test.ts` runs two copies side by side, including both writing and tidying one file at the same time.

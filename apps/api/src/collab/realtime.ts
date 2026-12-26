@@ -11,7 +11,8 @@ import { listFiles } from "../files/service.js";
 export interface SocketData {
   user: AuthUser;
   rooms: Map<string, Role>;
-  presence: Map<string, PresenceState>;
+  /** By room. A plain object, so other copies of the API can read it. */
+  presence: Record<string, PresenceState>;
 }
 
 type AppSocket = Socket<Record<string, (...args: any[]) => void>, Record<string, (...args: any[]) => void>, Record<string, never>, SocketData>;
@@ -44,7 +45,40 @@ export class Realtime {
   /** Server-side participants (demo bots): roomId → userId → presence. */
   private virtual = new Map<string, Map<string, PresenceState>>();
 
-  constructor(public io: Server, private db: Db, private docs: DocManager) {}
+  private shared = new Map<string, (...args: any[]) => unknown>();
+
+  /** `clustered`: other copies of the API may be running, and people in one room can be connected to different ones. */
+  constructor(public io: Server, private db: Db, private docs: DocManager, private clustered = false) {
+    this.onEverywhere("files:forget", (ids: string[]) => {
+      for (const id of ids) { this.fileRoom.delete(id); this.docs.forget(id); }
+    });
+    this.onEverywhere("virtual", (roomId: string, id: string, state: PresenceState | null) => {
+      const room = this.virtual.get(roomId) ?? new Map<string, PresenceState>();
+      if (state) this.virtual.set(roomId, room.set(id, state));
+      else if (room.delete(id) && !room.size) this.virtual.delete(roomId);
+    });
+    this.onEverywhere("member:kick", (roomId: string, userId: string) => this.kickHere(roomId, userId));
+    this.onEverywhere("member:role", (roomId: string, userId: string, role: Role) => this.roleHere(roomId, userId, role));
+    this.onEverywhere("user:rename", (userId: string, name: string) => this.renameHere(userId, name));
+  }
+
+  /** Registers something every copy of the API must do for the people connected to it. */
+  onEverywhere(name: string, fn: (...args: any[]) => unknown) {
+    this.shared.set(name, fn);
+    this.io.on(name as never, ((...args: unknown[]) => void Promise.resolve(fn(...args)).catch((e) => console.error(`[realtime] ${name}:`, e?.message))) as never);
+  }
+
+  /** Does it here, then asks the other copies to. */
+  async everywhere(name: string, ...args: unknown[]) {
+    if (this.clustered) this.io.serverSideEmit(name, ...args);
+    await this.shared.get(name)?.(...args);
+  }
+
+  /** Connections in a channel, on every copy. A copy that doesn't answer has just stopped or been paused, and holds nobody. */
+  async sockets(channel: string) {
+    if (!this.clustered) return this.io.in(channel).fetchSockets();
+    return this.io.in(channel).timeout(1500).fetchSockets().catch(() => this.io.local.in(channel).fetchSockets());
+  }
 
   attach() {
     this.io.use(async (socket, next) => {
@@ -57,7 +91,7 @@ export class Realtime {
         const data = socket.data as SocketData;
         data.user = user;
         data.rooms = new Map();
-        data.presence = new Map();
+        data.presence = {};
         next();
       } catch (e) {
         next(e as Error);
@@ -74,16 +108,20 @@ export class Realtime {
   /** Shows or clears a server-side participant's cursor. */
   setVirtualPresence(roomId: string, state: PresenceState | null, userId?: string) {
     const id = state?.userId ?? userId!;
-    const room = this.virtual.get(roomId) ?? new Map<string, PresenceState>();
-    this.virtual.set(roomId, room);
+    const joined = !this.hasVirtual(roomId, id);
+    if (!state && joined) return;
+    void this.everywhere("virtual", roomId, id, state);
     if (state) {
-      const joined = !room.has(id);
-      room.set(id, state);
       if (joined) this.emitRoom(roomId, "presence:join", { userId: id, displayName: state.displayName, color: state.color });
       this.io.to(roomChannel(roomId)).emit("presence:update", { ...state, socketId: `virtual:${id}` });
-    } else if (room.delete(id)) {
+    } else {
       this.io.to(roomChannel(roomId)).emit("presence:leave", { socketId: `virtual:${id}`, userId: id });
     }
+  }
+
+  /** Whether a server-side participant is in the room, on this copy or another. */
+  hasVirtual(roomId: string, userId: string) {
+    return this.virtual.get(roomId)?.has(userId) ?? false;
   }
 
   /** Sends a server-originated document update to everyone with the file open. */
@@ -93,7 +131,7 @@ export class Realtime {
 
   /** Real (socket-connected) people in a room. */
   async humansOnline(roomId: string): Promise<string[]> {
-    const sockets = await this.io.in(roomChannel(roomId)).fetchSockets();
+    const sockets = await this.sockets(roomChannel(roomId));
     return [...new Set(sockets.map((s) => (s.data as SocketData).user?.id).filter(Boolean) as string[])];
   }
 
@@ -119,8 +157,9 @@ export class Realtime {
     return f.roomId === roomId;
   }
 
+  /** Deleted files: drops them from memory. */
   forgetFiles(ids: string[]) {
-    for (const id of ids) this.fileRoom.delete(id);
+    void this.everywhere("files:forget", ids);
   }
 
   private onConnection(socket: AppSocket) {
@@ -144,9 +183,9 @@ export class Realtime {
         await this.db.membership.update({ where: { roomId_userId: { roomId, userId: user.id } }, data: { lastOpenedAt: new Date() } });
         socket.data.rooms.set(roomId, access.role);
         await socket.join(roomChannel(roomId));
-        const [members, files, online] = await Promise.all([this.members(roomId), listFiles(this.db, roomId), this.online(roomId)]);
+        const [members, files, here] = await Promise.all([this.members(roomId), listFiles(this.db, roomId), this.whoIsHere(roomId, socket.id)]);
         socket.to(roomChannel(roomId)).emit("presence:join", { userId: user.id, displayName: user.displayName, color: colorFor(user.id) });
-        ack?.({ ok: true, role: access.role, members, online, files, presence: this.presenceIn(roomId, socket.id) });
+        ack?.({ ok: true, role: access.role, members, files, ...here });
         for (const fn of this.joinListeners) {
           try { fn(roomId, user.id); } catch { /* listeners must not break joins */ }
         }
@@ -211,7 +250,7 @@ export class Realtime {
         head: typeof payload.head === "string" ? payload.head.slice(0, 512) : null,
         typing: Boolean(payload.typing),
       };
-      socket.data.presence.set(roomId, state);
+      socket.data.presence[roomId] = state;
       socket.to(roomChannel(roomId)).volatile.emit("presence:update", { ...state, socketId: socket.id });
     });
 
@@ -245,7 +284,7 @@ export class Realtime {
         this.authorize(socket, payload.roomId, "room:read");
         const allowed = ["offer", "answer", "candidate", "hangup", "ring", "decline", "accept"];
         if (!allowed.includes(payload.kind)) return;
-        const targets = await this.io.in(roomChannel(payload.roomId)).fetchSockets();
+        const targets = await this.sockets(roomChannel(payload.roomId));
         for (const t of targets) {
           if ((t.data as SocketData).user?.id === payload.to) {
             t.emit("call:signal", { roomId: payload.roomId, from: user.id, fromName: user.displayName, kind: payload.kind, data: payload.data });
@@ -271,7 +310,7 @@ export class Realtime {
     if (!socket.data.rooms.has(roomId)) return;
     this.announceLeave(socket, roomId);
     socket.data.rooms.delete(roomId);
-    socket.data.presence.delete(roomId);
+    delete socket.data.presence[roomId];
     await socket.leave(roomChannel(roomId));
     for (const ch of socket.rooms) if (ch.startsWith("file:")) {
       const fileId = ch.slice(5);
@@ -284,23 +323,16 @@ export class Realtime {
     return ms.map((m) => ({ userId: m.userId, displayName: m.user.displayName, role: m.role as Role, color: colorFor(m.userId) }));
   }
 
-  async online(roomId: string): Promise<string[]> {
-    const humans = await this.humansOnline(roomId);
-    return [...new Set([...humans, ...(this.virtual.get(roomId)?.keys() ?? [])])];
-  }
-
-  private presenceIn(roomId: string, exceptSocketId: string) {
-    const out: (PresenceState & { socketId: string })[] = [];
-    for (const [id, p] of this.virtual.get(roomId) ?? []) out.push({ ...p, socketId: `virtual:${id}` });
-    const sockets = this.io.sockets.adapter.rooms.get(roomChannel(roomId));
-    if (!sockets) return out;
-    for (const id of sockets) {
-      if (id === exceptSocketId) continue;
-      const s = this.io.sockets.sockets.get(id) as AppSocket | undefined;
-      const p = s?.data.presence?.get(roomId);
-      if (p) out.push({ ...p, socketId: id });
+  /** Everyone in the room, and where their cursors are. */
+  private async whoIsHere(roomId: string, exceptSocketId: string) {
+    const presence: (PresenceState & { socketId: string })[] = [], online = new Set<string>();
+    for (const [id, p] of this.virtual.get(roomId) ?? []) { online.add(id); presence.push({ ...p, socketId: `virtual:${id}` }); }
+    for (const s of await this.sockets(roomChannel(roomId))) {
+      const data = s.data as SocketData, p = data.presence?.[roomId];
+      if (data.user) online.add(data.user.id);
+      if (p && s.id !== exceptSocketId) presence.push({ ...p, socketId: s.id });
     }
-    return out;
+    return { online: [...online], presence };
   }
 
   /** Saves and broadcasts a chat message from a server-side participant. */
@@ -330,11 +362,15 @@ export class Realtime {
   }
 
   renameUser(userId: string, displayName: string) {
+    void this.everywhere("user:rename", userId, displayName);
+  }
+
+  private renameHere(userId: string, displayName: string) {
     for (const [, s] of this.io.sockets.sockets) {
       const data = s.data as SocketData;
       if (data.user?.id !== userId) continue;
       data.user.displayName = displayName;
-      for (const [roomId, p] of data.presence) {
+      for (const [roomId, p] of Object.entries(data.presence)) {
         p.displayName = displayName;
         s.to(roomChannel(roomId)).emit("presence:update", { ...p, socketId: s.id });
       }
@@ -344,18 +380,24 @@ export class Realtime {
 
   /** Removes a member's live access immediately. */
   async kick(roomId: string, userId: string) {
-    const sockets = await this.io.in(roomChannel(roomId)).fetchSockets();
-    for (const remote of sockets) {
-      if ((remote.data as SocketData).user?.id !== userId) continue;
-      const local = this.io.sockets.sockets.get(remote.id) as AppSocket | undefined;
-      remote.emit("room:removed", { roomId });
-      if (local) await this.leaveRoom(local, roomId);
-      else remote.leave(roomChannel(roomId));
-    }
+    await this.everywhere("member:kick", roomId, userId);
     this.emitRoom(roomId, "members:changed", { roomId });
   }
 
+  private async kickHere(roomId: string, userId: string) {
+    for (const s of [...this.io.sockets.sockets.values()] as AppSocket[]) {
+      if (s.data.user?.id !== userId || !s.data.rooms.has(roomId)) continue;
+      s.emit("room:removed", { roomId });
+      await this.leaveRoom(s, roomId);
+    }
+  }
+
   async roleChanged(roomId: string, userId: string, role: Role) {
+    await this.everywhere("member:role", roomId, userId, role);
+    this.emitRoom(roomId, "members:changed", { roomId });
+  }
+
+  private roleHere(roomId: string, userId: string, role: Role) {
     for (const [, s] of this.io.sockets.sockets) {
       const data = s.data as SocketData;
       if (data.user?.id === userId && data.rooms.has(roomId)) {
@@ -363,7 +405,6 @@ export class Realtime {
         s.emit("room:role", { roomId, role });
       }
     }
-    this.emitRoom(roomId, "members:changed", { roomId });
   }
 
   async roomVisibilityChanged(roomId: string, visibility: string) {

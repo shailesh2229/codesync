@@ -263,3 +263,12 @@ model AiUsage {
 
   @@index([userId, createdAt])
 }
+
+/// Live updates too big for a Postgres notification wait here for the other API copies. Managed by @socket.io/postgres-adapter.
+model SocketAttachment {
+  id        BigInt    @id @default(autoincrement())
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamptz(6)
+  payload   Bytes?
+
+  @@map("socket_io_attachments")
+}

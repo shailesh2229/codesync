@@ -18,6 +18,8 @@ export const env = {
   port: Number(process.env.PORT ?? 4100),
   databaseUrl: process.env.DATABASE_URL ?? "",
   webOrigins: (process.env.WEB_ORIGIN ?? "http://localhost:3200").split(",").map((s) => s.trim()).filter(Boolean),
+  /** Several copies of this API may run at once on the same database. */
+  cluster: process.env.CLUSTER === "true",
   sessionDays: 30,
   cookieName: "cs_session",
   pistonUrl: process.env.PISTON_URL || null,

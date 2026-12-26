@@ -32,7 +32,7 @@ A real-time collaborative code editor and technical interview platform. Several 
 
 ## 1. Live demo
 
-No account needed. Start the app ([Getting started](#10-getting-started)), open `/`, and choose **Try live demo**. Each scenario creates a private, temporary room that is deleted after two hours:
+**[Open CodeSync](https://codesync-eight-mauve.vercel.app)** and choose **Try live demo**. No account needed. It runs on free hosting, so the first visit after a quiet spell takes a few seconds. Each scenario creates a private, temporary room that is deleted after two hours:
 
 | Scenario | What you get |
 | --- | --- |
@@ -181,6 +181,7 @@ The API reads `apps/api/.env`. Every variable is listed with comments in [`apps/
 | `REQUIRE_VERIFIED_EMAIL` | `false` | Block room and invite creation until the email is confirmed. |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | | Enables "Continue with GitHub". |
 | `API_PUBLIC_URL` | `http://localhost:4100` | Used for the OAuth callback. |
+| `CLUSTER` | `false` | Set to `true` when several copies of the API share the database. Needs a direct connection string, not a pooled one. |
 | `PISTON_URL` | | Server-side execution through Piston. |
 | `ANTHROPIC_API_KEY`, `AI_MODEL` | `claude-opus-5-5` | Optional AI assistant. |
 | `DEMO_HOURS`, `GUEST_HOURS` | `2`, `24` | Lifetime of demo rooms and guest accounts. |
@@ -256,6 +257,10 @@ The [`Dockerfile`](Dockerfile) has two targets, `api` and `web`. The API contain
 
 > The Docker files were written without Docker available in the development environment and have not been run yet. The same build steps are exercised locally and by CI.
 
+### Live demo on Vercel
+
+`vercel.json` puts the web app and the API behind one address. The API is a container built from the last stage of the `Dockerfile`, and Neon provides Postgres. `WEB_ORIGIN`, `API_PUBLIC_URL` and `NEXT_PUBLIC_API_ORIGIN` are all set to the site's address. A push to `main` deploys both parts. Vercel may run several copies of the API and closes each WebSocket after five minutes; the browser reconnects and catches up from the journal.
+
 ## 16. Operations: backups, monitoring, benchmarks
 
 **Backups.** `npm run backup -w @codesync/api` writes a gzipped, line-per-row logical backup of every table. Bytes, JSON and timestamps keep their exact values.
@@ -277,8 +282,8 @@ Results on a laptop against the local dev server (includes the PostgreSQL journa
 
 | Clients | Edits | Ack p50 / p99 | Relay to all peers p50 / p99 |
 | --- | --- | --- | --- |
-| 5 | 200 | 0.5 / 1.4 ms | 0.6 / 1.6 ms |
-| 10 | 500 | 0.4 / 1.9 ms | 0.6 / 2.1 ms |
+| 5 | 200 | 2.0 / 6.1 ms | 2.1 / 6.3 ms |
+| 10 | 500 | 1.6 / 2.7 ms | 1.8 / 2.9 ms |
 
 These are loopback numbers; real-world latency is dominated by the network.
 
@@ -314,11 +319,11 @@ docs/                           architecture, API, events, screenshots
 
 ## 19. Known limitations
 
-- **One API process.** Realtime state lives in one API process. Running several needs a Socket.IO adapter (for example Redis) and sticky sessions.
+- **Live state that isn't shared.** Several API copies can run at once (`CLUSTER=true`), with Postgres carrying live updates between them. Rate limits are still counted per copy, and a demo teammate stops typing if its copy shuts down.
 - **Browser execution.** The browser runner executes JavaScript and Python only. Other languages need Piston.
 - **Calls.** Calls are 1:1, peer to peer. Strict networks need a TURN server (`NEXT_PUBLIC_TURN_*`).
 - **Schema changes.** The schema is applied with `prisma db push`. Add Prisma migrations before running against data you care about.
-- **Not yet done.** Public deployment.
+- **Email on the live demo.** No mail provider is connected there, so password recovery mails are not sent.
 
 ## 20. License
 

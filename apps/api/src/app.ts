@@ -3,11 +3,13 @@ import { createServer } from "node:http";
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import helmet from "helmet";
+import type { Pool } from "pg";
 import { Server } from "socket.io";
+import { createAdapter } from "@socket.io/postgres-adapter";
 import { env } from "./env.js";
 import type { Db } from "./lib/db.js";
 import { errorHandler, HttpError } from "./lib/http.js";
-import { requestLog } from "./lib/log.js";
+import { log, requestLog } from "./lib/log.js";
 import { sessionMiddleware } from "./auth/sessions.js";
 import { authRouter } from "./auth/routes.js";
 import { devOutbox, mailProvider } from "./lib/mailer.js";
@@ -15,7 +17,7 @@ import { roomsRouter } from "./rooms/routes.js";
 import { filesRouter } from "./files/routes.js";
 import { DocManager } from "./collab/docs.js";
 import { Realtime } from "./collab/realtime.js";
-import { RunService } from "./runs/service.js";
+import { ABANDONED_MS, RunService } from "./runs/service.js";
 import { runsRouter } from "./runs/routes.js";
 import { InterviewService } from "./interviews/service.js";
 import { aiRouter } from "./ai/routes.js";
@@ -23,7 +25,8 @@ import { githubRouter } from "./github/routes.js";
 import { DemoService } from "./demo/service.js";
 import { telemetryRouter } from "./telemetry/routes.js";
 
-export function createApp(db: Db) {
+/** `cluster`: a connection pool for passing live updates between several copies of this API. */
+export function createApp(db: Db, opts: { cluster?: Pool } = {}) {
   const app = express();
   const http = createServer(app);
   const docs = new DocManager(db);
@@ -80,8 +83,9 @@ export function createApp(db: Db) {
     cors: { origin: env.webOrigins, credentials: true },
     maxHttpBufferSize: 1e6,
     connectionStateRecovery: { maxDisconnectionDuration: 0 },
+    ...(opts.cluster ? { adapter: createAdapter(opts.cluster, { errorHandler: (e: Error) => log("warn", "live updates between copies", { error: e.message }) }) } : {}),
   });
-  realtime = new Realtime(io, db, docs);
+  realtime = new Realtime(io, db, docs, Boolean(opts.cluster));
   realtime.use((socket) => {
     socket.on("run:report", (payload) => void runs.report(socket.data.user.id, payload).catch(() => {}));
   });
@@ -91,11 +95,17 @@ export function createApp(db: Db) {
     app, http, io, docs, runs, interviews, realtime, demo,
     async start(port = env.port) {
       docs.start();
+      runs.start();
+      interviews.start();
       await runs.recover();
       await interviews.recover();
       demo.start();
       // Prune playback history past the retention window, hourly.
-      const prune = () => void docs.pruneHistory(env.playbackRetentionDays * 86_400_000).catch(() => {});
+      const prune = () => {
+        void docs.pruneHistory(env.playbackRetentionDays * 86_400_000).catch(() => {});
+        void runs.recover().catch(() => {});
+      };
+      setTimeout(() => void runs.recover().catch(() => {}), ABANDONED_MS).unref(); // runs a restart cut short
       prune();
       retention = setInterval(prune, 3_600_000);
       retention.unref?.();

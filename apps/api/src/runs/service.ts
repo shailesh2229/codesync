@@ -31,12 +31,23 @@ interface Pending { timer: NodeJS.Timeout; socketId?: string; abort?: AbortContr
 
 /** Extra time a browser gets to load a language runtime (Pyodide) before the run limit applies. */
 const RUNTIME_LOAD_MS: Record<RunnableLanguage, number> = { javascript: 0, python: 45_000 };
+/** Longer than any run can take. */
+export const ABANDONED_MS = RUN_LIMITS.wallClockMs + Math.max(...Object.values(RUNTIME_LOAD_MS)) + 15_000;
+
 export class RunService {
   private pending = new Map<string, Pending>();
   private queue: (() => Promise<void>)[] = [];
   private active = 0;
 
   constructor(private db: Db, private docs: DocManager, private rt: () => Realtime | null) {}
+
+  start() {
+    this.rt()?.onEverywhere("run:stop", (runId: string) => {
+      const p = this.pending.get(runId);
+      p?.abort?.abort();
+      if (p?.socketId) this.rt()?.io.to(p.socketId).emit("run:cancel", { runId });
+    });
+  }
 
   get provider() {
     return env.pistonUrl ? "piston" : "browser-sandbox";
@@ -127,27 +138,29 @@ export class RunService {
     const rt = this.rt();
     if (!rt) return null;
     if (hostId && hostId !== user.id) {
-      const sockets = await rt.io.in(`room:${roomId}`).fetchSockets();
+      const sockets = await rt.sockets(`room:${roomId}`);
       const host = sockets.find((s) => (s.data as { user?: AuthUser }).user?.id === hostId);
       if (host) return { userId: hostId, socketId: host.id };
     }
-    const own = socketId ? rt.io.sockets.sockets.get(socketId) : undefined;
+    // The request and the socket may be on different copies of the API. Every socket is in a channel named after itself.
+    const own = socketId ? (await rt.sockets(socketId)).find((s) => s.id === socketId) : undefined;
     if (own && (own.data as { user?: AuthUser }).user?.id === user.id) return { userId: user.id, socketId: own.id };
     return null;
   }
 
   private async dispatchToBrowser(id: string, socketId: string | undefined, source: string, tests: TestCase[], fnName: string, language: RunnableLanguage) {
-    const socket = socketId ? this.rt()?.io.sockets.sockets.get(socketId) : undefined;
-    if (!socket) {
+    const rt = this.rt();
+    if (!rt || !socketId) {
       await this.transition(id, "failed", { stderr: "No connected sandbox. Reload the room and try again." });
       return;
     }
     await this.transition(id, "running");
     const timer = setTimeout(() => {
+      this.pending.delete(id);
       void this.transition(id, "timed_out", { stderr: `Stopped after ${RUN_LIMITS.wallClockMs / 1000}s without a result.`, durationMs: RUN_LIMITS.wallClockMs });
     }, RUN_LIMITS.wallClockMs + RUNTIME_LOAD_MS[language] + 5_000);
     this.pending.set(id, { timer, socketId });
-    socket.emit("run:execute", {
+    rt.io.to(socketId).emit("run:execute", {
       runId: id,
       language,
       source: language === "javascript" ? source + harnessSuffix(fnName) : source,
@@ -266,9 +279,7 @@ if (__tests.length) process.stdout.write("\\n__CODESYNC_RESULTS__" + JSON.string
     if (!exec) throw notFound("Run not found");
     const access = await requireAccess(this.db, exec.roomId, user.id, "room:read");
     if (exec.requesterId !== user.id && access.role !== "owner") throw forbidden("Only the person who started the run can cancel it");
-    const pending = this.pending.get(runId);
-    pending?.abort?.abort();
-    if (pending?.socketId) this.rt()?.io.sockets.sockets.get(pending.socketId)?.emit("run:cancel", { runId });
+    await this.rt()?.everywhere("run:stop", runId);
     await this.transition(runId, "cancelled", { stderr: "Cancelled" });
     return this.view(runId, user.id);
   }
@@ -312,10 +323,10 @@ if (__tests.length) process.stdout.write("\\n__CODESYNC_RESULTS__" + JSON.string
     rt.emitRoom(view.roomId, "run:result", view);
   }
 
-  /** Marks runs left over from a previous process as failed. */
+  /** Marks runs left over from a process that is gone as failed. A younger one may still be running through another copy. */
   async recover() {
     await this.db.execution.updateMany({
-      where: { status: { in: ["queued", "running"] } },
+      where: { status: { in: ["queued", "running"] }, createdAt: { lt: new Date(Date.now() - ABANDONED_MS) } },
       data: { status: "failed", stderr: "The server restarted before this run finished. Run it again.", finishedAt: new Date() },
     });
   }

@@ -32,6 +32,9 @@ const VIEWER_SEED = `// Live session: building a tiny rate limiter.
 
 `;
 
+/** A bot's membership starts here. The copy of the API that moves it on runs the script. */
+const NOT_YET = new Date(0);
+
 /** Creates and runs the temporary rooms behind "Try live demo". */
 export class DemoService {
   private bots = new Map<string, DemoBot>();
@@ -62,8 +65,8 @@ export class DemoService {
         recordPlayback: true,
         memberships: {
           create: botOwns
-            ? [{ userId: bot.id, role: "owner" }, { userId, role: scenario === "viewer" ? "viewer" : "editor" }]
-            : [{ userId, role: "owner" }, { userId: bot.id, role: "editor" }],
+            ? [{ userId: bot.id, role: "owner", lastOpenedAt: NOT_YET }, { userId, role: scenario === "viewer" ? "viewer" : "editor" }]
+            : [{ userId, role: "owner" }, { userId: bot.id, role: "editor", lastOpenedAt: NOT_YET }],
         },
       },
     });
@@ -101,11 +104,12 @@ export class DemoService {
       where: { roomId, user: { isBot: true } }, include: { user: { select: { id: true, displayName: true } } },
     });
     if (!botMember || botMember.userId === userId || this.bots.has(roomId)) return;
+    if (this.rt()?.hasVirtual(roomId, botMember.userId)) return; // already here, run by another copy of the API
     const bot = new DemoBot(this.db, this.docs, this.rt, roomId, botMember.user);
     this.bots.set(roomId, bot);
-    // A rejoin (or an API restart) shows the bot again but does not replay its script.
-    const alreadyRan = (await this.db.message.count({ where: { roomId, authorId: bot.user.id } })) > 0;
-    this.script(room.demo as DemoScenario, bot, alreadyRan).catch((e) => {
+    // The script plays once, even when two copies see someone join at the same moment. After that a join only shows the bot again.
+    const { count } = await this.db.membership.updateMany({ where: { id: botMember.id, lastOpenedAt: NOT_YET }, data: { lastOpenedAt: new Date() } });
+    this.script(room.demo as DemoScenario, bot, count === 0).catch((e) => {
       reportError("api", "demo bot script failed", { roomId, error: (e as Error).message });
     });
   }
@@ -196,10 +200,9 @@ console.log(results); // [true, true, true, false, true]
       select: { id: true, files: { select: { id: true } } },
     });
     for (const room of rooms) {
-      this.bots.get(room.id)?.stop();
-      this.bots.delete(room.id);
+      await this.rt()?.everywhere("demo:stop", room.id);
       this.rt()?.emitRoom(room.id, "room:deleted", { roomId: room.id });
-      for (const f of room.files) this.docs.forget(f.id);
+      this.rt()?.forgetFiles(room.files.map((f) => f.id));
     }
     if (rooms.length) await this.db.room.deleteMany({ where: { id: { in: rooms.map((r) => r.id) } } });
     const users = await this.db.user.deleteMany({ where: { isGuest: true, expiresAt: { lt: now } } });
@@ -208,6 +211,10 @@ console.log(results); // [true, true, true, false, true]
   }
 
   start() {
+    this.rt()?.onEverywhere("demo:stop", (roomId: string) => {
+      this.bots.get(roomId)?.stop();
+      this.bots.delete(roomId);
+    });
     const run = () => void this.cleanup().catch((e) => reportError("api", "demo cleanup failed", { error: (e as Error).message }));
     run();
     this.cleanupTimer = setInterval(run, 10 * 60 * 1000);
@@ -257,14 +264,13 @@ console.log(results); // [true, true, true, false, true]
       });
       if (!room?.demo || !room.memberships.length) throw notFound("Demo room not found");
       const fresh = await this.createRoom(room.demo as DemoScenario, req.user.id);
-      this.bots.get(roomId)?.stop();
-      this.bots.delete(roomId);
+      await this.rt()?.everywhere("demo:stop", roomId);
       const files = await this.db.file.findMany({ where: { roomId }, select: { id: true } });
       const oldBots = await this.db.membership.findMany({ where: { roomId, user: { isBot: true } }, select: { userId: true } });
       this.rt()?.emitRoom(roomId, "room:deleted", { roomId });
       await this.db.room.delete({ where: { id: roomId } });
       await this.db.user.deleteMany({ where: { id: { in: oldBots.map((b) => b.userId) }, isBot: true } });
-      for (const f of files) this.docs.forget(f.id);
+      this.rt()?.forgetFiles(files.map((f) => f.id));
       res.status(201).json({ roomId: fresh.room.id, scenario: room.demo, expiresAt: fresh.room.expiresAt });
     }));
 

@@ -67,7 +67,6 @@ export function filesRouter(db: Db, docs: DocManager, rt: () => Realtime | null)
     const me = requireUser(req);
     const { file } = await requireFileAccess(db, req.params.id as string, me.id, "file:write");
     const ids = await deleteNode(db, file.id);
-    for (const id of ids) docs.forget(id);
     rt()?.forgetFiles(ids);
     await broadcastTree(file.roomId, { deleted: ids, by: me.id });
     res.json({ deleted: ids });

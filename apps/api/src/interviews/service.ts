@@ -33,6 +33,19 @@ export class InterviewService {
   private broadcast(i: Interview) {
     // Everyone receives the candidate view; the host refetches full test cases over HTTP.
     this.rt()?.emitRoom(i.roomId, "interview:state", this.state(i, { revealHidden: false }));
+    void this.rt()?.everywhere("interview:changed", i.id);
+  }
+
+  /**
+   * Any copy of the API with someone in the room keeps the clock too, because the
+   * one that started it may stop. Whichever gets there first ends the interview.
+   */
+  start() {
+    this.rt()?.onEverywhere("interview:changed", async (id: string) => {
+      const i = await this.db.interview.findUnique({ where: { id } });
+      if (i) this.schedule(i);
+    });
+    this.rt()?.onJoin((roomId) => void this.recover(roomId).catch(() => {}));
   }
 
   private schedule(i: Interview) {
@@ -50,12 +63,12 @@ export class InterviewService {
     const i = await this.db.interview.findUnique({ where: { id } });
     if (!i || i.status !== "running") return;
     if (i.deadline && i.deadline.getTime() > Date.now() + 50) return this.schedule(i);
-    const ended = await this.db.interview.update({ where: { id }, data: { status: "ended", endedAt: new Date(), remainingMs: 0 } });
-    this.broadcast(ended);
+    const { count } = await this.db.interview.updateMany({ where: { id, status: "running", deadline: i.deadline }, data: { status: "ended", endedAt: new Date(), remainingMs: 0 } });
+    if (count) this.broadcast(await this.db.interview.findUniqueOrThrow({ where: { id } }));
   }
 
-  async recover() {
-    const running = await this.db.interview.findMany({ where: { status: "running" } });
+  async recover(roomId?: string) {
+    const running = await this.db.interview.findMany({ where: { status: "running", roomId } });
     for (const i of running) {
       if (i.deadline && i.deadline.getTime() <= Date.now()) await this.expire(i.id);
       else this.schedule(i);
